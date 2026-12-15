@@ -1,0 +1,36 @@
+name: build
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 flex bison libdbus-1-dev \
+            wine64 dbus-daemon dbus-x11 python3-dbus python3-gi
+      - name: Build
+        run: |
+          mkdir build && cd build
+          ../configure --enable-win64 --disable-tests --without-x --without-freetype
+          grep 'define SONAME_LIBDBUS_1' include/config.h
+          make -j"$(nproc)" dlls/comdlg32/x86_64-windows/comdlg32.dll dlls/comdlg32/comdlg32.so
+      - name: Test with Ubuntu's Wine 9.0
+        run: |
+          wine=/usr/lib/x86_64-linux-gnu/wine
+          sudo cp build/dlls/comdlg32/x86_64-windows/comdlg32.dll $wine/x86_64-windows/
+          sudo cp build/dlls/comdlg32/comdlg32.so $wine/x86_64-unix/
+          /usr/bin/python3 -c 'import dbus, gi'
+          PATH=/usr/bin:$PATH .github/portal-test/run.sh /usr/lib/wine/wine64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: comdlg32-wine-9.0-x86_64
+          path: |
+            build/dlls/comdlg32/x86_64-windows/comdlg32.dll
+            build/dlls/comdlg32/comdlg32.so

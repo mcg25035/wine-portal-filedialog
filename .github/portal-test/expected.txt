@@ -1,0 +1,13 @@
+save: hr=00000000 type=2 ok=1 typechange=1  path=OUT\song.flac name=song.flac
+switch: hr=00000000 type=2 ok=1 typechange=2  path=OUT\song.flac name=song.flac
+addext: hr=00000000 type=2 ok=1 typechange=1  path=OUT\new.flac name=new.flac
+  OnOverwrite
+exists: hr=00000000 type=2 ok=1 typechange=1  path=OUT\exists.flac name=exists.flac
+chinese: hr=00000000 type=3 ok=1 typechange=1  path=OUT\歌 曲%.flp name=歌 曲%.flp
+cancel: hr=800704c7 type=2 ok=0 typechange=1
+reject: hr=00000000 type=2 ok=2 typechange=1  path=OUT\a.flac name=a.flac
+slow: hr=00000000 type=2 ok=1 typechange=1 responsive path=OUT\a.flac name=a.flac
+open: hr=00000000 type=3 ok=1 typechange=1  path=OUT\exists.flac name=exists.flac
+multi: hr=00000000 type=4 ok=1 typechange=1  count=2
+legacysave: 1 OUT\leg.flac idx=2
+legacymulti: 1 [OUT] [exists.flac] [two.flp]
