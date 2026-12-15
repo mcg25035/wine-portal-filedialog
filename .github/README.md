@@ -21,8 +21,8 @@ Only for Wine 9.0 based versions. Don't copy the files into a different version.
 
 ## Install
 
-Work on a **copy** of your Wine or runner. Build it as below, or take the files from the latest
-[workflow run](https://github.com/mcg25035/wine-portal-filedialog/actions) (needs a GitHub login), then copy:
+Work on a **copy** of your Wine or runner. Download the files from the [latest release](https://github.com/mcg25035/wine-portal-filedialog/releases/latest),
+or build them as described below, then copy:
 
 - `comdlg32.dll` to `lib/wine/x86_64-windows/` (replace)
 - `comdlg32.so` to `lib/wine/x86_64-unix/` (new file)
