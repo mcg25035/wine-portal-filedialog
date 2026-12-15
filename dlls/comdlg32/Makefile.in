@@ -3,6 +3,8 @@ MODULE    = comdlg32.dll
 IMPORTLIB = comdlg32
 IMPORTS   = uuid shell32 shlwapi comctl32 winspool user32 gdi32 advapi32
 DELAYIMPORTS = ole32
+UNIXLIB   = comdlg32.so
+UNIX_CFLAGS = $(DBUS_CFLAGS)
 
 SOURCES = \
 	cdlg32.c \
@@ -19,4 +21,6 @@ SOURCES = \
 	pd32_landscape.svg \
 	pd32_nocollate.svg \
 	pd32_portrait.svg \
-	printdlg.c
+	portal.c \
+	printdlg.c \
+	unixlib.c

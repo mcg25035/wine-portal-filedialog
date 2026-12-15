@@ -31,6 +31,8 @@
 #include "rpcproxy.h"
 #include "commdlg.h"
 #include "cderr.h"
+#include "winternl.h"
+#include "wine/unixlib.h"
 #include "wine/debug.h"
 #include "wine/heap.h"
 
@@ -65,6 +67,7 @@ BOOL WINAPI DllMain(HINSTANCE hInstance, DWORD Reason, LPVOID Reserved)
 
 		COMDLG32_hInstance = hInstance;
 		DisableThreadLibraryCalls(hInstance);
+		__wine_init_unix_call();  /* optional, only used for the desktop portal */
 
 		actctx.cbSize = sizeof(actctx);
 		actctx.hModule = COMDLG32_hInstance;

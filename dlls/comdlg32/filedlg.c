@@ -52,6 +52,8 @@
 #include <string.h>
 
 #define COBJMACROS
+#include "ntstatus.h"
+#define WIN32_NO_STATUS
 #include "windef.h"
 #include "winbase.h"
 #include "winternl.h"
@@ -66,6 +68,7 @@
 #include "shellapi.h"
 #include "shlobj.h"
 #include "filedlgbrowser.h"
+#include "portal.h"
 #include "shlwapi.h"
 
 #include "wine/debug.h"
@@ -4149,6 +4152,293 @@ static inline BOOL is_win16_looks(DWORD flags)
             !(flags & OFN_EXPLORER));
 }
 
+/***********************************************************************
+ * XDG Desktop Portal support
+ */
+
+static BOOL portal_supports_filedlg(const void *file, DWORD flags)
+{
+    enum portal_policy policy = portal_get_policy();
+
+    if (policy == PORTAL_POLICY_NEVER || !file)
+        return FALSE;
+    /* Hooks and templates are part of the application logic, don't skip them even when the portal is forced. */
+    if (flags & (OFN_ENABLEHOOK | OFN_ENABLETEMPLATE | OFN_ENABLETEMPLATEHANDLE))
+        return FALSE;
+    /* Old style dialogs use a different format for multiple files. */
+    if (flags & OFN_EXPLORER)
+        return TRUE;
+    return policy == PORTAL_POLICY_ALWAYS && !(flags & OFN_ALLOWMULTISELECT);
+}
+
+static const WCHAR *portal_get_filter_spec(const OPENFILENAMEW *ofn, UINT index)
+{
+    const WCHAR *p = ofn->lpstrFilter;
+
+    if (!p || !index) return NULL;
+    while (*p)
+    {
+        const WCHAR *spec = p + lstrlenW(p) + 1;
+        if (!--index) return spec;
+        p = spec + lstrlenW(spec) + 1;
+    }
+    return NULL;
+}
+
+static BOOL portal_buffer_too_small(OPENFILENAMEW *ofn, UINT size)
+{
+    if (ofn->nMaxFile) ofn->lpstrFile[0] = min(size, 0xffff);
+    COMDLG32_SetCommDlgExtendedError(FNERR_BUFFERTOOSMALL);
+    return FALSE;
+}
+
+/* Store the results, the first path is in 'path' and the remaining ones in 'ptr'. */
+static BOOL portal_store_results(OPENFILENAMEW *ofn, const WCHAR *path, UINT count, const char *ptr)
+{
+    const WCHAR *name = PathFindFileNameW(path), *ext;
+    UINT i, pos, len, dir_len = name - path;
+    BOOL multi = !!(ofn->Flags & OFN_ALLOWMULTISELECT);
+
+    len = lstrlenW(path) + 1;
+    if (len + multi > ofn->nMaxFile) return portal_buffer_too_small(ofn, len + multi);
+    lstrcpyW(ofn->lpstrFile, path);
+    if (multi) ofn->lpstrFile[len] = 0;
+
+    ofn->nFileOffset = dir_len;
+    ext = PathFindExtensionW(path);
+    ofn->nFileExtension = *ext ? ext - path + 1 : 0;
+
+    if (count > 1)
+    {
+        /* directory, followed by the file names */
+        if (dir_len > 3) ofn->lpstrFile[dir_len - 1] = 0;  /* keep the backslash of root directories */
+        else
+        {
+            if (++len + 1 > ofn->nMaxFile) return portal_buffer_too_small(ofn, len + 1);
+            ofn->lpstrFile[dir_len] = 0;
+            lstrcpyW(ofn->lpstrFile + dir_len + 1, name);
+            ofn->nFileOffset++;
+        }
+        ofn->nFileExtension = 0;
+        pos = len;
+        for (i = 1; i < count; i++)
+        {
+            WCHAR *other = portal_get_next_path(&ptr);
+
+            if (!other || wcsnicmp(other, path, dir_len) || wcschr(other + dir_len, '\\'))
+            {
+                WARN("skipping %s, not in the same directory\n", debugstr_w(other));
+                HeapFree(GetProcessHeap(), 0, other);
+                continue;
+            }
+            len = lstrlenW(other + dir_len) + 1;
+            if (pos + len + 1 > ofn->nMaxFile)
+            {
+                HeapFree(GetProcessHeap(), 0, other);
+                return portal_buffer_too_small(ofn, pos + len + 1);
+            }
+            lstrcpyW(ofn->lpstrFile + pos, other + dir_len);
+            HeapFree(GetProcessHeap(), 0, other);
+            pos += len;
+        }
+        ofn->lpstrFile[pos] = 0;
+    }
+    else if (ofn->lpstrFileTitle && ofn->nMaxFileTitle)
+        lstrcpynW(ofn->lpstrFileTitle, name, ofn->nMaxFileTitle);
+
+    return TRUE;
+}
+
+/* Returns FALSE if the portal can't be used, in that case show our own dialog. */
+static BOOL get_portal_filename(OPENFILENAMEW *ofn, UINT type, BOOL *ret)
+{
+    struct portal_file_chooser_params *params;
+    WCHAR path[MAX_PATH], ext[64], *str;
+    const WCHAR *spec, *p;
+    BOOL handled = FALSE, modified;
+    NTSTATUS status;
+    const char *ptr;
+    UINT pos;
+
+    if (!(params = malloc(sizeof(*params)))) return FALSE;
+    COMDLG32_SetCommDlgExtendedError(0);
+
+    lstrcpynW(path, ofn->lpstrFile, ARRAY_SIZE(path));
+    if (wcspbrk(path, L"*?")) path[0] = 0;
+
+    for (;;)
+    {
+        memset(params, 0, sizeof(*params));
+        portal_set_string(params->title, sizeof(params->title), ofn->lpstrTitle);
+        if (type == SAVE_DIALOG)
+        {
+            params->flags = PORTAL_FLAG_SAVE;
+            portal_set_string(params->name, sizeof(params->name), PathFindFileNameW(path));
+        }
+        else if (ofn->Flags & OFN_ALLOWMULTISELECT) params->flags = PORTAL_FLAG_MULTIPLE;
+
+        pos = 0;
+        for (p = ofn->lpstrFilter; p && *p; p = spec + lstrlenW(spec) + 1)
+        {
+            spec = p + lstrlenW(p) + 1;
+            if (!portal_add_filter(params, &pos, p, spec)) break;
+        }
+        if (params->filters[0]) params->filter_index = max(ofn->nFilterIndex, 1);
+
+        if (path[0] && !PathIsRelativeW(path))
+        {
+            WCHAR dir[MAX_PATH];
+            lstrcpyW(dir, path);
+            PathRemoveFileSpecW(dir);
+            portal_set_folder(params, dir);
+        }
+        if (!params->folder[0]) portal_set_folder(params, ofn->lpstrInitialDir);
+
+        status = portal_run(ofn->hwndOwner, params);
+        if (status == STATUS_CANCELLED)
+        {
+            *ret = FALSE;
+            handled = TRUE;
+            break;
+        }
+        ptr = params->results;
+        if (status || !(str = portal_get_next_path(&ptr)))
+        {
+            WARN("portal failed, status %#lx, using the builtin dialog\n", status);
+            break;
+        }
+        if (lstrlenW(str) >= ARRAY_SIZE(path))
+        {
+            WARN("path too long %s\n", debugstr_w(str));
+            HeapFree(GetProcessHeap(), 0, str);
+            break;
+        }
+        lstrcpyW(path, str);
+        HeapFree(GetProcessHeap(), 0, str);
+
+        if (params->filter_index) ofn->nFilterIndex = params->filter_index;
+
+        /* add the default extension, same as FILEDLG95_OnOpen() */
+        modified = FALSE;
+        if (type == SAVE_DIALOG && ofn->lpstrDefExt && !*PathFindExtensionW(path))
+        {
+            spec = portal_get_filter_spec(ofn, ofn->nFilterIndex);
+            if (!spec || !portal_get_spec_extension(spec, ext, ARRAY_SIZE(ext)))
+            {
+                ext[0] = '.';
+                lstrcpynW(ext + 1, ofn->lpstrDefExt, ARRAY_SIZE(ext) - 1);
+            }
+            if (ext[1] && lstrlenW(path) + lstrlenW(ext) < ARRAY_SIZE(path))
+            {
+                lstrcatW(path, ext);
+                modified = TRUE;
+            }
+        }
+
+        /* The portal has asked already, but for a different file name. */
+        if (modified && (ofn->Flags & OFN_OVERWRITEPROMPT) && PathFileExistsW(path))
+        {
+            WCHAR text[100];
+
+            LoadStringW(COMDLG32_hInstance, IDS_OVERWRITEFILE, text, ARRAY_SIZE(text));
+            if (MessageBoxW(ofn->hwndOwner, text, ofn->lpstrTitle, MB_YESNO | MB_ICONEXCLAMATION) != IDYES)
+                continue;
+        }
+
+        ofn->Flags &= ~(OFN_READONLY | OFN_EXTENSIONDIFFERENT);
+        if (ofn->lpstrDefExt)
+        {
+            p = PathFindExtensionW(path);
+            if (*p && lstrcmpiW(p + 1, ofn->lpstrDefExt)) ofn->Flags |= OFN_EXTENSIONDIFFERENT;
+        }
+
+        *ret = portal_store_results(ofn, path, params->result_count, ptr);
+        if (*ret && !(ofn->Flags & OFN_NOCHANGEDIR))
+        {
+            PathRemoveFileSpecW(path);
+            SetCurrentDirectoryW(path);
+        }
+        handled = TRUE;
+        break;
+    }
+
+    free(params);
+    return handled;
+}
+
+static WCHAR *portal_multisz_AtoW(const char *str)
+{
+    const char *end = str;
+    WCHAR *ret;
+    int len;
+
+    if (!str) return NULL;
+    while (*end) end += strlen(end) + 1;
+    end++;
+    len = MultiByteToWideChar(CP_ACP, 0, str, end - str, NULL, 0);
+    if ((ret = heap_alloc(len * sizeof(WCHAR))))
+        MultiByteToWideChar(CP_ACP, 0, str, end - str, ret, len);
+    return ret;
+}
+
+static BOOL get_portal_filenameA(OPENFILENAMEA *ofn, UINT type, BOOL *ret)
+{
+    OPENFILENAMEW ofnW = { sizeof(ofnW) };
+    BOOL handled = FALSE;
+    const WCHAR *end;
+    int len;
+
+    ofnW.nMaxFile = max(ofn->nMaxFile, MAX_PATH);
+    if (!(ofnW.lpstrFile = heap_alloc_zero(ofnW.nMaxFile * sizeof(WCHAR)))) return FALSE;
+    if (ofn->nMaxFile)
+        MultiByteToWideChar(CP_ACP, 0, ofn->lpstrFile, -1, ofnW.lpstrFile, ofnW.nMaxFile - 1);
+    ofnW.hwndOwner = ofn->hwndOwner;
+    ofnW.Flags = ofn->Flags;
+    ofnW.nFilterIndex = ofn->nFilterIndex;
+    ofnW.lpstrFilter = portal_multisz_AtoW(ofn->lpstrFilter);
+    ofnW.lpstrInitialDir = heap_strdupAtoW(ofn->lpstrInitialDir);
+    ofnW.lpstrTitle = heap_strdupAtoW(ofn->lpstrTitle);
+    ofnW.lpstrDefExt = heap_strdupAtoW(ofn->lpstrDefExt);
+
+    if ((handled = get_portal_filename(&ofnW, type, ret)) && *ret)
+    {
+        end = ofnW.lpstrFile + lstrlenW(ofnW.lpstrFile) + 1;
+        if (ofn->Flags & OFN_ALLOWMULTISELECT)
+        {
+            while (*end) end += lstrlenW(end) + 1;
+            end++;
+        }
+        len = WideCharToMultiByte(CP_ACP, 0, ofnW.lpstrFile, end - ofnW.lpstrFile, NULL, 0, NULL, NULL);
+        if (len > ofn->nMaxFile)
+        {
+            if (ofn->nMaxFile >= sizeof(WORD)) *(WORD *)ofn->lpstrFile = min(len, 0xffff);
+            COMDLG32_SetCommDlgExtendedError(FNERR_BUFFERTOOSMALL);
+            *ret = FALSE;
+        }
+        else
+        {
+            WideCharToMultiByte(CP_ACP, 0, ofnW.lpstrFile, end - ofnW.lpstrFile, ofn->lpstrFile, len, NULL, NULL);
+            ofn->Flags = ofnW.Flags;
+            ofn->nFilterIndex = ofnW.nFilterIndex;
+            /* offsets are in bytes */
+            ofn->nFileOffset = WideCharToMultiByte(CP_ACP, 0, ofnW.lpstrFile, ofnW.nFileOffset, NULL, 0, NULL, NULL);
+            ofn->nFileExtension = ofnW.nFileExtension ?
+                WideCharToMultiByte(CP_ACP, 0, ofnW.lpstrFile, ofnW.nFileExtension, NULL, 0, NULL, NULL) : 0;
+            if (ofn->lpstrFileTitle && ofn->nMaxFileTitle)
+                lstrcpynA(ofn->lpstrFileTitle, ofn->lpstrFile + ofn->nFileOffset, ofn->nMaxFileTitle);
+        }
+    }
+    else if (handled && CommDlgExtendedError() == FNERR_BUFFERTOOSMALL && ofn->nMaxFile >= sizeof(WORD))
+        *(WORD *)ofn->lpstrFile = ofnW.lpstrFile[0];
+
+    heap_free(ofnW.lpstrFile);
+    heap_free((void *)ofnW.lpstrFilter);
+    heap_free((void *)ofnW.lpstrInitialDir);
+    heap_free((void *)ofnW.lpstrTitle);
+    heap_free((void *)ofnW.lpstrDefExt);
+    return handled;
+}
+
 /* ------------------ APIs ---------------------- */
 
 /***********************************************************************
@@ -4163,6 +4453,8 @@ static inline BOOL is_win16_looks(DWORD flags)
  */
 BOOL WINAPI GetOpenFileNameA(OPENFILENAMEA *ofn)
 {
+    BOOL ret;
+
     TRACE("flags 0x%08lx\n", ofn->Flags);
 
     if (!valid_struct_size( ofn->lStructSize ))
@@ -4174,6 +4466,9 @@ BOOL WINAPI GetOpenFileNameA(OPENFILENAMEA *ofn)
     /* OFN_FILEMUSTEXIST implies OFN_PATHMUSTEXIST */
     if (ofn->Flags & OFN_FILEMUSTEXIST)
         ofn->Flags |= OFN_PATHMUSTEXIST;
+
+    if (portal_supports_filedlg(ofn->lpstrFile, ofn->Flags) && get_portal_filenameA(ofn, OPEN_DIALOG, &ret))
+        return ret;
 
     if (is_win16_looks(ofn->Flags))
         return GetFileName31A(ofn, OPEN_DIALOG);
@@ -4198,6 +4493,8 @@ BOOL WINAPI GetOpenFileNameA(OPENFILENAMEA *ofn)
  */
 BOOL WINAPI GetOpenFileNameW(OPENFILENAMEW *ofn)
 {
+    BOOL ret;
+
     TRACE("flags 0x%08lx\n", ofn->Flags);
 
     if (!valid_struct_size( ofn->lStructSize ))
@@ -4209,6 +4506,9 @@ BOOL WINAPI GetOpenFileNameW(OPENFILENAMEW *ofn)
     /* OFN_FILEMUSTEXIST implies OFN_PATHMUSTEXIST */
     if (ofn->Flags & OFN_FILEMUSTEXIST)
         ofn->Flags |= OFN_PATHMUSTEXIST;
+
+    if (portal_supports_filedlg(ofn->lpstrFile, ofn->Flags) && get_portal_filename(ofn, OPEN_DIALOG, &ret))
+        return ret;
 
     if (is_win16_looks(ofn->Flags))
         return GetFileName31W(ofn, OPEN_DIALOG);
@@ -4234,11 +4534,16 @@ BOOL WINAPI GetOpenFileNameW(OPENFILENAMEW *ofn)
  */
 BOOL WINAPI GetSaveFileNameA(OPENFILENAMEA *ofn)
 {
+    BOOL ret;
+
     if (!valid_struct_size( ofn->lStructSize ))
     {
         COMDLG32_SetCommDlgExtendedError( CDERR_STRUCTSIZE );
         return FALSE;
     }
+
+    if (portal_supports_filedlg(ofn->lpstrFile, ofn->Flags) && get_portal_filenameA(ofn, SAVE_DIALOG, &ret))
+        return ret;
 
     if (is_win16_looks(ofn->Flags))
         return GetFileName31A(ofn, SAVE_DIALOG);
@@ -4264,11 +4569,16 @@ BOOL WINAPI GetSaveFileNameA(OPENFILENAMEA *ofn)
 BOOL WINAPI GetSaveFileNameW(
 	LPOPENFILENAMEW ofn) /* [in/out] address of init structure */
 {
+    BOOL ret;
+
     if (!valid_struct_size( ofn->lStructSize ))
     {
         COMDLG32_SetCommDlgExtendedError( CDERR_STRUCTSIZE );
         return FALSE;
     }
+
+    if (portal_supports_filedlg(ofn->lpstrFile, ofn->Flags) && get_portal_filename(ofn, SAVE_DIALOG, &ret))
+        return ret;
 
     if (is_win16_looks(ofn->Flags))
         return GetFileName31W(ofn, SAVE_DIALOG);
