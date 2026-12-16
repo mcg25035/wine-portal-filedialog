@@ -123,10 +123,16 @@ typedef struct FileDialogImpl {
     IShellItem *psi_folder;
 
     HWND dlg_hwnd;
+    /* XDG Desktop Portal: our dialog runs hidden and the portal is shown in its place. With custom
+     * controls, the dialog is shown after the portal without the controls that choose the file. */
+    BOOL portal_mode;
+    BOOL portal_hidden;
+    BOOL portal_custom;
+    BOOL portal_running;
+    BOOL portal_ended;      /* EndDialog() was called */
     HWND portal_owner;
-    BOOL portal_active;
-    BOOL portal_closed;
-    HRESULT portal_close_hr;
+    WCHAR *portal_asked;    /* the portal asked about overwriting this file already */
+    UINT portal_min_height;
     IExplorerBrowser *peb;
     DWORD ebevents_cookie;
 
@@ -154,6 +160,11 @@ typedef struct FileDialogImpl {
 
     HANDLE user_actctx;
 } FileDialogImpl;
+
+static UINT portal_itemdlg_message(void);
+static void portal_itemdlg_run(FileDialogImpl *This);
+static void portal_custom_layout(FileDialogImpl *This);
+static void portal_custom_update_choice(FileDialogImpl *This);
 
 /**************************************************************************
  * Event wrappers.
@@ -463,7 +474,9 @@ static BOOL set_file_name(FileDialogImpl *This, LPCWSTR str)
 
     This->set_filename = str ? StrDupW(str) : NULL;
 
-    return SetDlgItemTextW(This->dlg_hwnd, IDC_FILENAME, This->set_filename);
+    if (!SetDlgItemTextW(This->dlg_hwnd, IDC_FILENAME, This->set_filename)) return FALSE;
+    if (This->portal_custom) portal_custom_update_choice(This);
+    return TRUE;
 }
 
 static void fill_filename_from_selection(FileDialogImpl *This)
@@ -648,7 +661,9 @@ static HRESULT on_default_action(FileDialogImpl *This)
                 if(newext)
                 {
                     WCHAR *ext = PathFindExtensionW(canon_filename);
-                    if(lstrcmpiW(ext, newext))
+                    /* "a.wave" is fine for "*.wav;*.wave" */
+                    if(lstrcmpiW(ext, newext) && !(This->filterspec_count && *ext &&
+                       PathMatchSpecW(PathFindFileNameW(canon_filename), This->filterspecs[This->filetypeindex].pszSpec)))
                         lstrcatW(canon_filename, newext);
                 }
             }
@@ -749,8 +764,16 @@ static HRESULT on_default_action(FileDialogImpl *This)
                     hr = IShellItemArray_GetItemAt(This->psia_results, i, &shellitem);
                     if (SUCCEEDED(hr))
                     {
-                        if (shell_item_exists(shellitem))
+                        WCHAR *path = NULL;
+
+                        /* don't ask twice */
+                        if (This->portal_asked)
+                            IShellItem_GetDisplayName(shellitem, SIGDN_FILESYSPATH, &path);
+                        if (path && !lstrcmpiW(path, This->portal_asked))
+                            TRACE("the portal has asked about %s\n", debugstr_w(path));
+                        else if (shell_item_exists(shellitem))
                             hr = events_OnOverwrite(This, shellitem);
+                        CoTaskMemFree(path);
 
                         IShellItem_Release(shellitem);
                     }
@@ -802,7 +825,10 @@ static void show_opendropdown(FileDialogImpl *This)
         This->opendropdown_selection = mii.wID;
 
         if(SUCCEEDED(on_default_action(This)))
+        {
+            This->portal_ended = TRUE;
             EndDialog(This->dlg_hwnd, S_OK);
+        }
         else
             This->opendropdown_has_selection = FALSE;
     }
@@ -1727,6 +1753,12 @@ static void update_layout(FileDialogImpl *This)
         return;
     }
 
+    if (This->portal_custom)
+    {
+        portal_custom_layout(This);
+        return;
+    }
+
     if(dialog_rc.right < min_width || dialog_rc.bottom < min_height)
     {
         TRACE("Dialog size (%ld, %ld) too small, not updating layout\n", dialog_rc.right, dialog_rc.bottom);
@@ -2164,6 +2196,10 @@ static LRESULT on_wm_initdialog(HWND hwnd, LPARAM lParam)
     if ((hitem = GetDlgItem(This->dlg_hwnd, IDC_FILENAME)))
         SetFocus(hitem);
 
+    /* posted, so that whatever the application posted during the initialization is done first */
+    if (This->portal_hidden)
+        PostMessageW(hwnd, portal_itemdlg_message(), 0, 0);
+
     return FALSE;
 }
 
@@ -2181,6 +2217,11 @@ static LRESULT on_wm_getminmaxinfo(FileDialogImpl *This, LPARAM lparam)
     /* FIXME */
     mmi->ptMinTrackSize.x = 640;
     mmi->ptMinTrackSize.y = 480;
+    if (This && This->portal_custom)
+    {
+        mmi->ptMinTrackSize.x = 400;
+        mmi->ptMinTrackSize.y = This->portal_min_height;
+    }
 
     return FALSE;
 }
@@ -2210,7 +2251,10 @@ static LRESULT on_idok(FileDialogImpl *This)
     TRACE("%p\n", This);
 
     if(SUCCEEDED(on_default_action(This)))
+    {
+        This->portal_ended = TRUE;
         EndDialog(This->dlg_hwnd, S_OK);
+    }
 
     return FALSE;
 }
@@ -2219,6 +2263,7 @@ static LRESULT on_idcancel(FileDialogImpl *This)
 {
     TRACE("%p\n", This);
 
+    This->portal_ended = TRUE;
     EndDialog(This->dlg_hwnd, HRESULT_FROM_WIN32(ERROR_CANCELLED));
 
     return FALSE;
@@ -2318,6 +2363,7 @@ static LRESULT on_wm_command(FileDialogImpl *This, WPARAM wparam, LPARAM lparam)
     case IDC_NAVFORWARD:      return on_browse_forward(This);
     case IDC_FILETYPE:        return on_command_filetype(This, wparam, lparam);
     case IDC_NAVUP:           return on_browse_up(This);
+    case IDC_PORTAL_AGAIN:    if (This->portal_custom) portal_itemdlg_run(This); return FALSE;
     default:                  TRACE("Unknown command.\n");
     }
     return FALSE;
@@ -2334,6 +2380,18 @@ static INT_PTR CALLBACK itemdlg_dlgproc(HWND hwnd, UINT umessage, WPARAM wparam,
     case WM_SIZE:             return on_wm_size(This);
     case WM_GETMINMAXINFO:    return on_wm_getminmaxinfo(This, lparam);
     case WM_DESTROY:          return on_wm_destroy(This);
+    case WM_WINDOWPOSCHANGING:
+        /* the dialog manager shows the dialog when it's idle */
+        if (This && This->portal_hidden) ((WINDOWPOS *)lparam)->flags &= ~SWP_SHOWWINDOW;
+        return FALSE;
+    }
+    if (umessage && umessage == portal_itemdlg_message())
+    {
+        /* SetFolder() from our custom dialog: browse there, then show the portal there */
+        if (wparam && This && This->peb && This->psi_setfolder && This->portal_custom)
+            IExplorerBrowser_BrowseToObject(This->peb, (IUnknown *)This->psi_setfolder, SBSP_ABSOLUTE);
+        portal_itemdlg_run(This);
+        return TRUE;
     }
 
     return FALSE;
@@ -2354,9 +2412,35 @@ static HRESULT create_dialog(FileDialogImpl *This, HWND parent)
         ActivateActCtx(COMDLG32_hActCtx, &ctx_cookie);
 
     SetLastError(0);
-    res = DialogBoxParamW(COMDLG32_hInstance,
-                          MAKEINTRESOURCEW(NEWFILEOPENV3ORD),
-                          parent, itemdlg_dlgproc, (LPARAM)This);
+    if (This->portal_mode)
+    {
+        HRSRC res_info = FindResourceW(COMDLG32_hInstance, MAKEINTRESOURCEW(NEWFILEOPENV3ORD), (LPCWSTR)RT_DIALOG);
+        const void *template = res_info ? LockResource(LoadResource(COMDLG32_hInstance, res_info)) : NULL;
+        DWORD size = res_info ? SizeofResource(COMDLG32_hInstance, res_info) : 0;
+        void *copy = template ? malloc(size) : NULL;
+
+        res = -1;
+        if (copy)
+        {
+            /* DLGTEMPLATEEX has the style at offset 12 */
+            DWORD *style = (DWORD *)((BYTE *)copy + (((const WORD *)template)[1] == 0xffff ? 12 : 0));
+            memcpy(copy, template, size);
+            *style &= ~WS_VISIBLE;
+            This->portal_hidden = TRUE;
+            This->portal_custom = This->portal_ended = FALSE;
+            This->portal_owner = parent;
+            res = DialogBoxIndirectParamW(COMDLG32_hInstance, copy, parent, itemdlg_dlgproc, (LPARAM)This);
+            This->portal_hidden = This->portal_custom = FALSE;
+            This->portal_owner = NULL;
+            free(This->portal_asked);
+            This->portal_asked = NULL;
+            free(copy);
+        }
+    }
+    else
+        res = DialogBoxParamW(COMDLG32_hInstance,
+                              MAKEINTRESOURCEW(NEWFILEOPENV3ORD),
+                              parent, itemdlg_dlgproc, (LPARAM)This);
     This->dlg_hwnd = NULL;
 
     if (COMDLG32_hActCtx != INVALID_HANDLE_VALUE)
@@ -2443,119 +2527,18 @@ static PIDLIST_ABSOLUTE portal_create_pidl(const WCHAR *path)
     return SHSimpleIDListFromPath(path);
 }
 
-static void portal_set_result_folder(FileDialogImpl *This, const WCHAR *path)
+static UINT portal_itemdlg_message(void)
 {
-    WCHAR dir[MAX_PATH];
-    PIDLIST_ABSOLUTE pidl;
-    IShellItem *item;
+    static UINT msg;
 
-    lstrcpynW(dir, path, ARRAY_SIZE(dir));
-    PathRemoveFileSpecW(dir);
-    if (!(pidl = portal_create_pidl(dir)))
-        return;
-    if (SUCCEEDED(SHCreateItemFromIDList(pidl, &IID_IShellItem, (void **)&item)))
-    {
-        if (This->psi_folder) IShellItem_Release(This->psi_folder);
-        This->psi_folder = item;
-    }
-    ILFree(pidl);
+    if (!msg) msg = RegisterWindowMessageW(L"WinePortalFileDialog");
+    return msg;
 }
 
-static void portal_clear_results(FileDialogImpl *This)
+static void portal_init_params(FileDialogImpl *This, struct portal_file_chooser_params *params)
 {
-    if (This->psia_results) IShellItemArray_Release(This->psia_results);
-    This->psia_results = NULL;
-    if (This->psia_selection) IShellItemArray_Release(This->psia_selection);
-    This->psia_selection = NULL;
-}
-
-/* Returns S_OK if the result has been accepted, S_FALSE to let the user choose again. */
-static HRESULT portal_handle_result(FileDialogImpl *This, struct portal_file_chooser_params *params)
-{
-    UINT i, count = 0, prev_index = This->filetypeindex;
-    const char *ptr = params->results;
-    PIDLIST_ABSOLUTE *pidls;
-    WCHAR path[MAX_PATH];
-    BOOL modified = FALSE;
-    HRESULT hr = E_FAIL;
-
-    if (!(pidls = calloc(params->result_count, sizeof(*pidls))))
-        return E_OUTOFMEMORY;
-
-    for (i = 0; i < params->result_count; i++)
-    {
-        WCHAR *dos_path = portal_get_next_path(&ptr);
-
-        if (!dos_path || lstrlenW(dos_path) >= ARRAY_SIZE(path))
-        {
-            WARN("can't use path %s\n", debugstr_w(dos_path));
-            HeapFree(GetProcessHeap(), 0, dos_path);
-            goto done;
-        }
-        lstrcpyW(path, dos_path);
-        HeapFree(GetProcessHeap(), 0, dos_path);
-
-        if (!i)
-        {
-            set_file_name(This, PathFindFileNameW(path));
-            portal_set_result_folder(This, path);
-
-            if (params->filter_index && params->filter_index - 1 != This->filetypeindex &&
-                params->filter_index <= This->filterspec_count)
-            {
-                This->filetypeindex = params->filter_index - 1;
-                TRACE("File type selection changed to %u.\n", This->filetypeindex);
-                events_OnTypeChange(This);
-            }
-            if (This->dlg_type == ITEMDLG_TYPE_SAVE &&
-                (modified = portal_fix_extension(This, path, ARRAY_SIZE(path), prev_index)))
-                TRACE("adjusted path %s\n", debugstr_w(path));
-            set_file_name(This, PathFindFileNameW(path));
-        }
-
-        if (!(pidls[i] = portal_create_pidl(path)))
-        {
-            WARN("no pidl for %s\n", debugstr_w(path));
-            goto done;
-        }
-        count++;
-    }
-
-    portal_clear_results(This);
-    if (FAILED(hr = SHCreateShellItemArrayFromIDLists(count, (LPCITEMIDLIST *)pidls, &This->psia_results)))
-        goto done;
-    IShellItemArray_AddRef(This->psia_selection = This->psia_results);
-
-    /* The portal has asked already, but for a different file name. */
-    if (modified && (This->options & FOS_OVERWRITEPROMPT))
-    {
-        IShellItem *item;
-
-        if (SUCCEEDED(IShellItemArray_GetItemAt(This->psia_results, 0, &item)))
-        {
-            if (shell_item_exists(item) && FAILED(events_OnOverwrite(This, item)))
-                hr = S_FALSE;
-            IShellItem_Release(item);
-        }
-    }
-
-    if (hr == S_OK && events_OnFileOk(This) != S_OK)
-        hr = S_FALSE;
-    if (hr == S_FALSE)
-        portal_clear_results(This);
-
-done:
-    for (i = 0; i < count; i++)
-        ILFree(pidls[i]);
-    free(pidls);
-    return hr;
-}
-
-static void portal_init_params(FileDialogImpl *This, struct portal_file_chooser_params *params, BOOL retry)
-{
-    const WCHAR *filename = This->set_filename;
-    IShellItem *folder = retry ? This->psi_folder : NULL;
-    WCHAR path[MAX_PATH], *str;
+    IShellItem *folder;
+    WCHAR path[MAX_PATH], *str = NULL;
     UINT i, pos = 0;
 
     memset(params, 0, sizeof(*params));
@@ -2577,9 +2560,10 @@ static void portal_init_params(FileDialogImpl *This, struct portal_file_chooser_
             params->filter_index = This->filetypeindex + 1;
     }
 
-    if (filename && *filename && lstrlenW(filename) < ARRAY_SIZE(path) && !wcspbrk(filename, L"*?\""))
+    /* what our dialog has, the application may have changed it */
+    if (get_file_name(This, &str) && lstrlenW(str) < ARRAY_SIZE(path) && !wcspbrk(str, L"*?\""))
     {
-        lstrcpyW(path, filename);
+        lstrcpyW(path, str);
         if (params->flags & PORTAL_FLAG_SAVE)
         {
             if (!*PathFindExtensionW(path))
@@ -2592,8 +2576,9 @@ static void portal_init_params(FileDialogImpl *This, struct portal_file_chooser_
             portal_set_folder(params, path);
         }
     }
+    CoTaskMemFree(str);
 
-    if (!folder) folder = This->psi_setfolder ? This->psi_setfolder : This->psi_defaultfolder;
+    folder = This->psi_folder ? This->psi_folder : This->psi_setfolder ? This->psi_setfolder : This->psi_defaultfolder;
     if (!params->folder[0] && folder && SUCCEEDED(IShellItem_GetDisplayName(folder, SIGDN_FILESYSPATH, &str)))
     {
         portal_set_folder(params, str);
@@ -2601,63 +2586,276 @@ static void portal_init_params(FileDialogImpl *This, struct portal_file_chooser_
     }
 }
 
-/* Returns FALSE if the portal can't be used, in that case show our own dialog. */
-static BOOL show_portal_dialog(FileDialogImpl *This, HWND owner, HRESULT *ret)
+/* Puts the choice into our dialog as if the user had made it there: file type, folder, the files
+ * selected in the list, and the file name. */
+static BOOL portal_itemdlg_replay(FileDialogImpl *This, struct portal_file_chooser_params *params)
+{
+    const char *ptr = params->results;
+    PIDLIST_ABSOLUTE pidl, current = NULL;
+    WCHAR *path, *other, *names, *tmp;
+    UINT i, size, pos, dir_len;
+    IShellView *view;
+
+    if (!(path = portal_get_next_path(&ptr))) return FALSE;
+    TRACE("chose %s, %u file(s)\n", debugstr_w(path), params->result_count);
+    dir_len = PathFindFileNameW(path) - path;
+
+    if (params->filter_index && params->filter_index <= This->filterspec_count &&
+        params->filter_index - 1 != This->filetypeindex)
+    {
+        HWND combo = GetDlgItem(This->dlg_hwnd, IDC_FILETYPE);
+
+        SendMessageW(combo, CB_SETCURSEL, params->filter_index - 1, 0);
+        SendMessageW(This->dlg_hwnd, WM_COMMAND, MAKEWPARAM(IDC_FILETYPE, CBN_SELCHANGE), (LPARAM)combo);
+    }
+
+    {
+        WCHAR dir[MAX_PATH];
+
+        lstrcpynW(dir, path, min(dir_len + 1, ARRAY_SIZE(dir)));
+        if ((pidl = portal_create_pidl(dir)))
+        {
+            if (!This->psi_folder || FAILED(SHGetIDListFromObject((IUnknown *)This->psi_folder, &current)) ||
+                !ILIsEqual(pidl, current))
+                IExplorerBrowser_BrowseToIDList(This->peb, pidl, SBSP_ABSOLUTE);
+            ILFree(current);
+            ILFree(pidl);
+        }
+    }
+
+    /* the names, as the file name box has them after selecting several files */
+    size = lstrlenW(path + dir_len) + 3;
+    if (!(names = malloc(size * sizeof(WCHAR))))
+    {
+        HeapFree(GetProcessHeap(), 0, path);
+        return FALSE;
+    }
+    pos = swprintf(names, size, params->result_count > 1 ? L"\"%s\"" : L"%s", path + dir_len);
+    for (i = 1; i < params->result_count; i++)
+    {
+        if (!(other = portal_get_next_path(&ptr))) continue;
+        size = lstrlenW(other + dir_len) + 4;
+        if (wcsnicmp(other, path, dir_len) || wcschr(other + dir_len, '\\'))
+            WARN("skipping %s, not in the same directory\n", debugstr_w(other));
+        else if ((tmp = realloc(names, (pos + size) * sizeof(WCHAR))))
+        {
+            names = tmp;
+            pos += swprintf(names + pos, size, L" \"%s\"", other + dir_len);
+        }
+        HeapFree(GetProcessHeap(), 0, other);
+    }
+
+    /* select them in the list, like a click */
+    if (SUCCEEDED(IExplorerBrowser_GetCurrentView(This->peb, &IID_IShellView, (void **)&view)))
+    {
+        IFolderView *folder_view;
+        IShellFolder *folder;
+
+        if (SUCCEEDED(IShellView_QueryInterface(view, &IID_IFolderView, (void **)&folder_view)))
+        {
+            if (SUCCEEDED(IFolderView_GetFolder(folder_view, &IID_IShellFolder, (void **)&folder)))
+            {
+                WCHAR *list = NULL, *name;
+                UINT size_used, n = COMDLG32_SplitFileNames(names, lstrlenW(names), &list, &size_used);
+
+                for (i = 0, name = list; i < n; i++, name += lstrlenW(name) + 1)
+                {
+                    LPITEMIDLIST child;
+
+                    if (SUCCEEDED(IShellFolder_ParseDisplayName(folder, NULL, NULL, name, NULL, &child, NULL)))
+                    {
+                        IShellView_SelectItem(view, child, i ? SVSI_SELECT :
+                                              SVSI_SELECT | SVSI_DESELECTOTHERS | SVSI_FOCUSED | SVSI_ENSUREVISIBLE);
+                        ILFree(child);
+                    }
+                }
+                HeapFree(GetProcessHeap(), 0, list);
+                IShellFolder_Release(folder);
+            }
+            IFolderView_Release(folder_view);
+        }
+        IShellView_Release(view);
+    }
+
+    set_file_name(This, names);
+    free(names);
+
+    /* The portal has asked about overwriting this file. */
+    free(This->portal_asked);
+    This->portal_asked = NULL;
+    if (This->dlg_type == ITEMDLG_TYPE_SAVE && (This->portal_asked = malloc((lstrlenW(path) + 1) * sizeof(WCHAR))))
+        lstrcpyW(This->portal_asked, path);
+
+    HeapFree(GetProcessHeap(), 0, path);
+    return TRUE;
+}
+
+static void portal_custom_update_choice(FileDialogImpl *This)
+{
+    WCHAR *folder = NULL, *name = NULL, *text = NULL;
+
+    if (!This->dlg_hwnd || !GetDlgItem(This->dlg_hwnd, IDC_PORTAL_CHOICE)) return;
+    if (This->psi_folder) IShellItem_GetDisplayName(This->psi_folder, SIGDN_FILESYSPATH, &folder);
+    get_file_name(This, &name);
+
+    if (folder && name && *name && PathIsRelativeW(name) &&
+        (text = malloc((lstrlenW(folder) + lstrlenW(name) + 4) * sizeof(WCHAR))))
+    {
+        lstrcpyW(text, folder);
+        if (wcschr(name, '"')) lstrcatW(text, L"  ");  /* several files */
+        else PathAddBackslashW(text);
+        lstrcatW(text, name);
+    }
+    portal_set_choice_text(This->dlg_hwnd, text ? text : name);
+    free(text);
+    CoTaskMemFree(folder);
+    CoTaskMemFree(name);
+}
+
+static void portal_custom_layout(FileDialogImpl *This)
+{
+    static const UINT vspacing = 4, hspacing = 4;
+    HWND dlg = This->dlg_hwnd, hwnd;
+    RECT dialog_rc, area, rc, empty = { 0 };
+    int x, y, button_height = 0, cctrls_height;
+
+    GetClientRect(dlg, &dialog_rc);
+
+    /* the list is still there, for our own logic, but the portal shows the files */
+    if (This->peb) IExplorerBrowser_SetRect(This->peb, NULL, empty);
+
+    /* the choice, at the top */
+    SetRect(&area, hspacing, vspacing, dialog_rc.right - hspacing, dialog_rc.bottom);
+    y = vspacing + portal_layout_choice_controls(dlg, &area) + 2 * vspacing;
+
+    /* the buttons, at the bottom right */
+    x = dialog_rc.right - hspacing;
+    if ((hwnd = GetDlgItem(dlg, IDCANCEL)) && GetWindowRect(hwnd, &rc))
+    {
+        button_height = rc.bottom - rc.top;
+        x -= rc.right - rc.left;
+        SetWindowPos(hwnd, NULL, x, dialog_rc.bottom - button_height - vspacing, 0, 0,
+                     SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE);
+        x -= hspacing;
+    }
+    if (update_open_dropdown(This) && (hwnd = GetDlgItem(dlg, psh1)) && GetWindowRect(hwnd, &rc))
+    {
+        x -= rc.right - rc.left;
+        SetWindowPos(hwnd, NULL, x, dialog_rc.bottom - button_height - vspacing, 0, 0,
+                     SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+    if ((hwnd = GetDlgItem(dlg, IDOK)) && GetWindowRect(hwnd, &rc))
+    {
+        x -= rc.right - rc.left;
+        SetWindowPos(hwnd, NULL, x, dialog_rc.bottom - button_height - vspacing, 0, 0,
+                     SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+
+    /* the custom controls, in between */
+    cctrls_height = ctrl_container_resize(This, dialog_rc.right - 2 * hspacing);
+    if (This->cctrls_hwnd)
+        SetWindowPos(This->cctrls_hwnd, NULL, hspacing, y, dialog_rc.right - 2 * hspacing, cctrls_height,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+
+    This->portal_min_height = y + cctrls_height + 2 * vspacing + button_height + vspacing;
+}
+
+/* Our dialog, without the controls that choose the file: the portal did that. */
+static void portal_custom_show(FileDialogImpl *This)
+{
+    static const UINT hidden_ids[] = { IDC_NAV_TOOLBAR, IDC_FILENAMESTATIC, IDC_FILENAME, IDC_FILETYPESTATIC, IDC_FILETYPE };
+    HWND dlg = This->dlg_hwnd, hwnd;
+    RECT rc, client;
+    int height;
+    UINT i;
+
+    This->portal_hidden = FALSE;
+    This->portal_custom = TRUE;
+    for (i = 0; i < ARRAY_SIZE(hidden_ids); i++)
+        if ((hwnd = GetDlgItem(dlg, hidden_ids[i]))) ShowWindow(hwnd, SW_HIDE);
+
+    portal_create_choice_controls(dlg);
+    portal_custom_update_choice(This);
+
+    /* as small as the controls allow, still centered */
+    portal_custom_layout(This);
+    GetClientRect(dlg, &client);
+    GetWindowRect(dlg, &rc);
+    height = rc.bottom - rc.top - client.bottom + This->portal_min_height;
+    SetWindowPos(dlg, NULL, rc.left, rc.top + (rc.bottom - rc.top - height) / 2, rc.right - rc.left, height,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+    portal_custom_layout(This);
+
+    ShowWindow(dlg, SW_SHOWNORMAL);
+    SetForegroundWindow(dlg);
+    if ((hwnd = GetDlgItem(dlg, IDOK))) SetFocus(hwnd);
+}
+
+/* Shows the portal in place of our dialog, then replays the choice and presses OK. With custom
+ * controls, our dialog is shown after the portal instead, with a button to go back to it. */
+static void portal_itemdlg_run(FileDialogImpl *This)
 {
     struct portal_file_chooser_params *params;
-    BOOL retry = FALSE, handled = FALSE;
+    HWND dlg = This ? This->dlg_hwnd : NULL;
+    BOOL shown, custom;
     NTSTATUS status;
-    HRESULT hr;
 
-    if (!(params = malloc(sizeof(*params))))
-        return FALSE;
+    if (!dlg || This->portal_running || This->portal_ended) return;
+    if (!This->portal_hidden && !This->portal_custom) return;
+    shown = This->portal_custom;
+    /* Only skip our dialog when we are sure that there's nothing of the application in it. */
+    custom = shown || !list_empty(&This->cctrls) || This->hmenu_opendropdown;
+
+    if (!This->peb || !(params = malloc(sizeof(*params))))
+    {
+        if (!shown)
+        {
+            This->portal_hidden = FALSE;
+            ShowWindow(dlg, SW_SHOWNORMAL);
+        }
+        return;
+    }
 
     /* the application may release the dialog from a callback */
     IFileDialog2_AddRef(&This->IFileDialog2_iface);
-    This->portal_active = TRUE;
-    This->portal_closed = FALSE;
-    This->portal_owner = owner;
+    This->portal_running = TRUE;
+    portal_init_params(This, params);
+    status = portal_run(shown ? dlg : This->portal_owner, params);
+    This->portal_running = FALSE;
+    if (This->portal_ended || !IsWindow(dlg)) goto done;
 
-    /* same as on_wm_initdialog() */
-    if (This->filterspec_count)
-        events_OnTypeChange(This);
-
-    while (!This->portal_closed)
+    if (status == STATUS_CANCELLED)
     {
-        portal_init_params(This, params, retry);
-        status = portal_run(owner, params);
-        if (This->portal_closed) break;
-
-        if (status == STATUS_CANCELLED)
+        /* from our dialog: back to the previous choice */
+        if (!shown) SendMessageW(dlg, WM_COMMAND, MAKEWPARAM(IDCANCEL, BN_CLICKED), (LPARAM)GetDlgItem(dlg, IDCANCEL));
+        goto done;
+    }
+    if (status || !portal_itemdlg_replay(This, params))
+    {
+        WARN("portal failed, status %#lx\n", status);
+        if (!shown)
         {
-            *ret = HRESULT_FROM_WIN32(ERROR_CANCELLED);
-            handled = TRUE;
-            break;
+            This->portal_hidden = FALSE;
+            ShowWindow(dlg, SW_SHOWNORMAL);
         }
-        if (status || FAILED(hr = portal_handle_result(This, params)))
-        {
-            WARN("portal failed, status %#lx, using the builtin dialog\n", status);
-            break;
-        }
-        if (hr == S_OK)
-        {
-            *ret = S_OK;
-            handled = TRUE;
-            break;
-        }
-        retry = TRUE;
+        goto done;
     }
 
-    if (This->portal_closed)
+    if (custom)
     {
-        *ret = This->portal_close_hr;
-        handled = TRUE;
+        if (!shown) portal_custom_show(This);
+        else portal_custom_update_choice(This);
+        goto done;
     }
-    This->portal_active = FALSE;
-    This->portal_owner = NULL;
+
+    SendMessageW(dlg, WM_COMMAND, MAKEWPARAM(IDOK, BN_CLICKED), (LPARAM)GetDlgItem(dlg, IDOK));
+    /* the application refused the file: let the user choose again */
+    if (!This->portal_ended && IsWindow(dlg))
+        PostMessageW(dlg, portal_itemdlg_message(), 0, 0);
+
+done:
     IFileDialog2_Release(&This->IFileDialog2_iface);
     free(params);
-    return handled;
 }
 
 /**************************************************************************
@@ -2782,16 +2980,10 @@ static HRESULT WINAPI IFileDialog2_fnShow(IFileDialog2 *iface, HWND hwndOwner)
 
     This->opendropdown_has_selection = FALSE;
 
-    if (This->portal_active)
-        return E_UNEXPECTED;
-
-    if (portal_supports_itemdlg(This) && show_portal_dialog(This, hwndOwner, &hr))
-    {
-        TRACE("Returning 0x%08lx\n", hr);
-        return hr;
-    }
-
-    return create_dialog(This, hwndOwner);
+    This->portal_mode = portal_supports_itemdlg(This);
+    hr = create_dialog(This, hwndOwner);
+    This->portal_mode = FALSE;
+    return hr;
 }
 
 static HRESULT WINAPI IFileDialog2_fnSetFileTypes(IFileDialog2 *iface, UINT cFileTypes,
@@ -2966,6 +3158,10 @@ static HRESULT WINAPI IFileDialog2_fnSetFolder(IFileDialog2 *iface, IShellItem *
     if(This->psi_setfolder)
         IShellItem_AddRef(This->psi_setfolder);
 
+    /* The application wants to browse there, for example from a favorites menu. */
+    if (This->portal_custom && This->dlg_hwnd && psi && !This->portal_running)
+        PostMessageW(This->dlg_hwnd, portal_itemdlg_message(), 1, 0);
+
     return S_OK;
 }
 
@@ -3128,11 +3324,9 @@ static HRESULT WINAPI IFileDialog2_fnClose(IFileDialog2 *iface, HRESULT hr)
     TRACE("%p (0x%08lx)\n", This, hr);
 
     if(This->dlg_hwnd)
-        EndDialog(This->dlg_hwnd, hr);
-    else if(This->portal_active)
     {
-        This->portal_closed = TRUE;
-        This->portal_close_hr = hr;
+        This->portal_ended = TRUE;
+        EndDialog(This->dlg_hwnd, hr);
     }
 
     return S_OK;

@@ -32,6 +32,7 @@
 #include "commdlg.h"
 #include "cdlg.h"
 #include "portal.h"
+#include "shlwapi.h"
 
 #include "wine/debug.h"
 
@@ -194,4 +195,92 @@ NTSTATUS portal_run( HWND owner, struct portal_file_chooser_params *params )
 
     TRACE( "status %#lx\n", args.status );
     return args.status;
+}
+
+void portal_create_choice_controls( HWND dlg )
+{
+    HFONT font = (HFONT)SendMessageW( dlg, WM_GETFONT, 0, 0 );
+    WCHAR text[64];
+    HWND hwnd;
+
+    hwnd = CreateWindowExW( 0, L"Static", NULL, WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX | SS_PATHELLIPSIS,
+                            0, 0, 0, 0, dlg, (HMENU)IDC_PORTAL_CHOICE, COMDLG32_hInstance, NULL );
+    SendMessageW( hwnd, WM_SETFONT, (WPARAM)font, FALSE );
+    LoadStringW( COMDLG32_hInstance, IDS_PORTAL_CHOOSE_AGAIN, text, ARRAY_SIZE(text) );
+    hwnd = CreateWindowExW( 0, L"Button", text, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                            0, 0, 0, 0, dlg, (HMENU)IDC_PORTAL_AGAIN, COMDLG32_hInstance, NULL );
+    SendMessageW( hwnd, WM_SETFONT, (WPARAM)font, FALSE );
+}
+
+void portal_set_choice_text( HWND dlg, const WCHAR *text )
+{
+    WCHAR prefix[64], *str;
+    UINT len;
+
+    LoadStringW( COMDLG32_hInstance, IDS_PORTAL_SELECTED, prefix, ARRAY_SIZE(prefix) );
+    len = lstrlenW( prefix ) + (text ? lstrlenW( text ) : 0) + 2;
+    if (!(str = malloc( len * sizeof(WCHAR) ))) return;
+    lstrcpyW( str, prefix );
+    if (text && *text)
+    {
+        lstrcatW( str, L" " );
+        lstrcatW( str, text );
+    }
+    SetDlgItemTextW( dlg, IDC_PORTAL_CHOICE, str );
+    free( str );
+}
+
+/* Places the choice and the button at the top of 'area', returns the height used. */
+UINT portal_layout_choice_controls( HWND dlg, const RECT *area )
+{
+    HWND label = GetDlgItem( dlg, IDC_PORTAL_CHOICE ), button = GetDlgItem( dlg, IDC_PORTAL_AGAIN );
+    HWND ok = GetDlgItem( dlg, IDOK );
+    int width = 100, height = 24, text_height = 16;
+    WCHAR text[64];
+    HFONT font;
+    SIZE size;
+    RECT rc;
+    HDC hdc;
+
+    if (!label || !button) return 0;
+    if (ok && GetWindowRect( ok, &rc ))
+    {
+        width = rc.right - rc.left;
+        height = rc.bottom - rc.top;
+    }
+    if ((hdc = GetDC( button )))
+    {
+        font = SelectObject( hdc, (HFONT)SendMessageW( button, WM_GETFONT, 0, 0 ) );
+        GetWindowTextW( button, text, ARRAY_SIZE(text) );
+        if (GetTextExtentPoint32W( hdc, text, lstrlenW( text ), &size ))
+        {
+            width = max( width, size.cx + 16 );
+            text_height = size.cy;
+        }
+        SelectObject( hdc, font );
+        ReleaseDC( button, hdc );
+    }
+
+    SetWindowPos( button, NULL, area->right - width, area->top, width, height, SWP_NOZORDER | SWP_NOACTIVATE );
+    SetWindowPos( label, NULL, area->left, area->top + (height - text_height) / 2,
+                  max( 0, area->right - width - 8 - area->left ), text_height, SWP_NOZORDER | SWP_NOACTIVATE );
+    return height;
+}
+
+/* "path" for one file, otherwise "folder  "name1" "name2" ..." with names in the same format. */
+WCHAR *portal_format_choice( const WCHAR *path, UINT count, const WCHAR *names )
+{
+    UINT len = lstrlenW( path ) + (names ? lstrlenW( names ) : 0) + 4;
+    WCHAR *str;
+
+    if (!(str = malloc( len * sizeof(WCHAR) ))) return NULL;
+    lstrcpyW( str, path );
+    if (count > 1 && names)
+    {
+        WCHAR *name = str + (PathFindFileNameW( str ) - str);
+        *name = 0;
+        lstrcatW( str, L"  " );
+        lstrcatW( str, names );
+    }
+    return str;
 }

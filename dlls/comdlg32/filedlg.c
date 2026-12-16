@@ -207,6 +207,11 @@ static void COMCTL32_ReleaseStgMedium(STGMEDIUM medium);
 static INT_PTR CALLBACK FileOpenDlgProc95(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam);
 static INT_PTR FILEDLG95_HandleCustomDialogMessages(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam);
 static BOOL FILEDLG95_OnOpenMultipleFiles(HWND hwnd, LPWSTR lpstrFileList, UINT nFileCount, UINT sizeUsed);
+static BOOL portal_hide_filedlg(const FileOpenDlgInfos *info);
+static UINT portal_filedlg_message(void);
+static void FILEDLG95_PortalRun(HWND hwnd);
+static void portal_filedlg_layout(HWND hwnd, FileOpenDlgInfos *info);
+static BOOL portal_filedlg_open(HWND hwnd, FileOpenDlgInfos *info);
 static BOOL BrowseSelectedFolder(HWND hwnd);
 
 static BOOL get_config_key_as_dword(HKEY hkey, const WCHAR *name, DWORD *value)
@@ -339,7 +344,7 @@ static void filedlg_collect_places_pidls(FileOpenDlgInfos *fodInfos)
 static BOOL GetFileName95(FileOpenDlgInfos *fodInfos)
 {
     LRESULT lRes;
-    void *template;
+    void *template, *copy = NULL;
     HRSRC hRes;
     HANDLE hDlgTmpl = 0;
     WORD templateid;
@@ -392,6 +397,22 @@ static BOOL GetFileName95(FileOpenDlgInfos *fodInfos)
       fodInfos->HookMsg.sharevistring = RegisterWindowMessageW(SHAREVISTRINGW);
     }
 
+    /* The portal is shown instead, keep our dialog hidden. It still runs, for the hook. */
+    if ((fodInfos->portal.active = portal_hide_filedlg(fodInfos)))
+    {
+        DWORD size = SizeofResource(COMDLG32_hInstance, hRes);
+
+        if ((copy = heap_alloc(size)))
+        {
+            /* DLGTEMPLATEEX has the style at offset 12 */
+            DWORD *style = (DWORD *)((BYTE *)copy + (((WORD *)template)[1] == 0xffff ? 12 : 0));
+            memcpy(copy, template, size);
+            *style &= ~WS_VISIBLE;
+            template = copy;
+        }
+        else fodInfos->portal.active = FALSE;
+    }
+
     if (fodInfos->unicode)
       lRes = DialogBoxIndirectParamW(COMDLG32_hInstance,
                                      template,
@@ -406,6 +427,7 @@ static BOOL GetFileName95(FileOpenDlgInfos *fodInfos)
                                      (LPARAM) fodInfos);
     if (fodInfos->ole_initialized)
         OleUninitialize();
+    heap_free(copy);
 
     /* Unable to create the dialog */
     if( lRes == -1)
@@ -567,6 +589,7 @@ static BOOL GetFileDialog95(FileOpenDlgInfos *info, UINT dlg_type)
         SetCurrentDirectoryW(current_dir);
         heap_free(current_dir);
     }
+    heap_free(info->portal.asked);
 
     if (!info->unicode)
     {
@@ -1333,6 +1356,15 @@ INT_PTR CALLBACK FileOpenDlgProc95(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM l
                      gripx, gripy, hwnd, (HMENU) -1, COMDLG32_hInstance, NULL);
          }
 
+         if (fodInfos->portal.active)
+         {
+             HWND child;
+
+             for (child = GetWindow(hwnd, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT))
+                 if (fodInfos->portal.nb_std < ARRAY_SIZE(fodInfos->portal.std))
+                     fodInfos->portal.std[fodInfos->portal.nb_std++] = child;
+         }
+
       	 fodInfos->DlgInfos.hwndCustomDlg =
      	   CreateTemplateDialog((FileOpenDlgInfos *)lParam, hwnd);
 
@@ -1380,10 +1412,29 @@ INT_PTR CALLBACK FileOpenDlgProc95(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM l
          if(fodInfos->ofnInfos->Flags & OFN_EXPLORER)
              SendCustomDlgNotificationMessage(hwnd,CDN_SELCHANGE);
 
+         /* posted, so that whatever the hook posted during the initialization is done first */
+         if (fodInfos->portal.active)
+             PostMessageW(hwnd, portal_filedlg_message(), 0, 0);
+
          return 0;
        }
+    case WM_WINDOWPOSCHANGING:
+      {
+         FileOpenDlgInfos *fodInfos = get_filedlg_infoptr(hwnd);
+
+         /* the dialog manager shows the dialog when it's idle */
+         if (fodInfos && fodInfos->portal.active && !fodInfos->portal.custom)
+             ((WINDOWPOS *)lParam)->flags &= ~SWP_SHOWWINDOW;
+         return FALSE;
+      }
     case WM_SIZE:
-      return FILEDLG95_OnWMSize(hwnd, wParam);
+      {
+        LRESULT ret = FILEDLG95_OnWMSize(hwnd, wParam);
+        FileOpenDlgInfos *fodInfos = get_filedlg_infoptr(hwnd);
+
+        if (fodInfos && fodInfos->portal.custom) portal_filedlg_layout(hwnd, fodInfos);
+        return ret;
+      }
     case WM_GETMINMAXINFO:
       return FILEDLG95_OnWMGetMMI( hwnd, (LPMINMAXINFO)lParam);
     case WM_COMMAND:
@@ -1466,6 +1517,11 @@ INT_PTR CALLBACK FileOpenDlgProc95(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM l
     default :
       if(uMsg >= CDM_FIRST && uMsg <= CDM_LAST)
         return FILEDLG95_HandleCustomDialogMessages(hwnd, uMsg, wParam, lParam);
+      if (uMsg && uMsg == portal_filedlg_message())
+      {
+        FILEDLG95_PortalRun(hwnd);
+        return TRUE;
+      }
       return FALSE;
   }
 }
@@ -1964,6 +2020,9 @@ static LRESULT FILEDLG95_FillControls(HWND hwnd, WPARAM wParam, LPARAM lParam)
  */
 void FILEDLG95_Clean(HWND hwnd)
 {
+      FileOpenDlgInfos *info = get_filedlg_infoptr(hwnd);
+
+      if (info) info->portal.ended = TRUE;
       FILEDLG95_FILETYPE_Clean(hwnd);
       FILEDLG95_LOOKIN_Clean(hwnd);
       FILEDLG95_SHELL_Clean(hwnd);
@@ -1997,7 +2056,11 @@ static LRESULT FILEDLG95_OnWMCommand(HWND hwnd, WPARAM wParam)
   {
     /* OK button */
   case IDOK:
-    FILEDLG95_OnOpen(hwnd);
+    if (fodInfos->portal.active) portal_filedlg_open(hwnd, fodInfos);
+    else FILEDLG95_OnOpen(hwnd);
+    break;
+  case IDC_PORTAL_AGAIN:
+    if (fodInfos->portal.custom) FILEDLG95_PortalRun(hwnd);
     break;
     /* Cancel button */
   case IDCANCEL:
@@ -4364,6 +4427,288 @@ static BOOL get_portal_filename(OPENFILENAMEW *ofn, UINT type, BOOL *ret)
 
     free(params);
     return handled;
+}
+
+/* Dialogs with a hook: our dialog runs hidden so that the hook sees everything it expects, the
+ * portal is shown in its place, and the choice is replayed into our dialog as if the user had made
+ * it there. */
+static BOOL portal_hide_filedlg(const FileOpenDlgInfos *info)
+{
+    DWORD flags = info->ofnInfos->Flags;
+
+    if (portal_get_policy() != PORTAL_POLICY_ALWAYS || !info->ofnInfos->lpstrFile) return FALSE;
+    if (!(flags & OFN_EXPLORER)) return FALSE;
+    return is_dialog_hooked(info) || (flags & (OFN_ENABLETEMPLATE | OFN_ENABLETEMPLATEHANDLE));
+}
+
+static UINT portal_filedlg_message(void)
+{
+    static UINT msg;
+
+    if (!msg) msg = RegisterWindowMessageW(L"WinePortalFileDialog");
+    return msg;
+}
+
+/* Only skip our dialog when we are sure that the application didn't add anything to it. */
+static BOOL portal_filedlg_has_app_controls(const FileOpenDlgInfos *info, HWND hwnd)
+{
+    HWND child;
+    UINT i;
+
+    if (info->portal.nb_std == ARRAY_SIZE(info->portal.std)) return TRUE;
+    /* standard controls that the portal doesn't have */
+    for (i = 0; i < 2; i++)
+    {
+        HWND control = GetDlgItem(hwnd, i ? pshHelp : IDC_OPENREADONLY);
+        if (control && (GetWindowLongW(control, GWL_STYLE) & WS_VISIBLE))
+        {
+            TRACE("control %#x is shown\n", i ? pshHelp : IDC_OPENREADONLY);
+            return TRUE;
+        }
+    }
+    if (info->DlgInfos.hwndCustomDlg && GetWindow(info->DlgInfos.hwndCustomDlg, GW_CHILD))
+    {
+        TRACE("controls in the hook dialog\n");
+        return TRUE;
+    }
+    for (child = GetWindow(hwnd, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT))
+    {
+        if (child == info->DlgInfos.hwndCustomDlg || child == info->ShellInfos.hwndView) continue;
+        for (i = 0; i < info->portal.nb_std; i++) if (info->portal.std[i] == child) break;
+        if (i == info->portal.nb_std)
+        {
+            TRACE("control %p added by the application\n", child);
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static void portal_filedlg_reveal(HWND hwnd, FileOpenDlgInfos *info)
+{
+    info->portal.active = FALSE;
+    ShowWindow(hwnd, SW_SHOWNORMAL);
+}
+
+/* The standard controls that choose the file, the portal does that. */
+static const UINT portal_filedlg_hidden_ids[] =
+{
+    IDC_LOOKINSTATIC, IDC_LOOKIN, IDC_TOOLBARSTATIC, IDC_TOOLBARPLACES,
+    IDC_FILENAMESTATIC, IDC_FILENAME, IDC_FILETYPESTATIC, IDC_FILETYPE,
+};
+
+static void portal_filedlg_layout(HWND hwnd, FileOpenDlgInfos *info)
+{
+    RECT rc;
+
+    /* where the file list is */
+    if (!info->ShellInfos.hwndView || !GetWindowRect(info->ShellInfos.hwndView, &rc)) return;
+    MapWindowPoints(NULL, hwnd, (POINT *)&rc, 2);
+    portal_layout_choice_controls(hwnd, &rc);
+}
+
+static void portal_filedlg_show_custom(HWND hwnd, FileOpenDlgInfos *info)
+{
+    UINT i;
+
+    info->portal.custom = TRUE;
+    for (i = 0; i < ARRAY_SIZE(portal_filedlg_hidden_ids); i++)
+    {
+        HWND control = GetDlgItem(hwnd, portal_filedlg_hidden_ids[i]);
+        if (control) ShowWindow(control, SW_HIDE);
+    }
+    if (info->DlgInfos.hwndTB) ShowWindow(info->DlgInfos.hwndTB, SW_HIDE);
+    if (info->ShellInfos.hwndView) ShowWindow(info->ShellInfos.hwndView, SW_HIDE);
+    portal_create_choice_controls(hwnd);
+    portal_filedlg_layout(hwnd, info);
+    ShowWindow(hwnd, SW_SHOWNORMAL);
+    SetForegroundWindow(hwnd);
+    SetFocus(GetDlgItem(hwnd, IDOK));
+}
+
+static void portal_filedlg_command(HWND hwnd, UINT id, UINT code, HWND control)
+{
+    /* through the window procedure, applications may have subclassed the dialog */
+    SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(id, code), (LPARAM)control);
+}
+
+/* OK, the file was chosen in the portal. */
+static BOOL portal_filedlg_open(HWND hwnd, FileOpenDlgInfos *info)
+{
+    DWORD prompt = info->ofnInfos->Flags & OFN_OVERWRITEPROMPT;
+    WCHAR name[MAX_PATH], folder[MAX_PATH];
+    BOOL ret;
+
+    /* only if the file is still the one chosen in the portal, the application may change it */
+    GetWindowTextW(info->DlgInfos.hwndFileName, name, ARRAY_SIZE(name));
+    if (info->portal.asked && !lstrcmpW(name, info->portal.asked) &&
+        COMDLG32_GetDisplayNameOf(info->ShellInfos.pidlAbsCurrent, folder) &&
+        !lstrcmpiW(folder, info->portal.asked_folder))
+        info->ofnInfos->Flags &= ~OFN_OVERWRITEPROMPT;
+    ret = FILEDLG95_OnOpen(hwnd);
+    if (!info->portal.ended) info->ofnInfos->Flags = (info->ofnInfos->Flags & ~OFN_OVERWRITEPROMPT) | prompt;
+    return ret;
+}
+
+/* "name1" "name2" ..., what the edit box contains after selecting several files */
+static WCHAR *portal_filedlg_file_list(const WCHAR *path, UINT count, const char *ptr)
+{
+    const WCHAR *name = PathFindFileNameW(path);
+    UINT i, len, pos, dir_len = name - path, size = lstrlenW(name) + 3;
+    WCHAR *list, *other, *tmp;
+
+    if (!(list = heap_alloc(size * sizeof(WCHAR)))) return NULL;
+    if (count < 2)
+    {
+        lstrcpyW(list, name);
+        return list;
+    }
+    pos = swprintf(list, size, L"\"%s\"", name);
+    for (i = 1; i < count; i++)
+    {
+        if (!(other = portal_get_next_path(&ptr))) continue;
+        if (wcsnicmp(other, path, dir_len) || wcschr(other + dir_len, '\\'))
+            WARN("skipping %s, not in the same directory\n", debugstr_w(other));
+        else
+        {
+            len = lstrlenW(other + dir_len);
+            if ((tmp = heap_realloc(list, (pos + len + 4) * sizeof(WCHAR))))
+            {
+                list = tmp;
+                pos += swprintf(list + pos, len + 4, L" \"%s\"", other + dir_len);
+            }
+        }
+        HeapFree(GetProcessHeap(), 0, other);
+    }
+    return list;
+}
+
+/* Shows the portal, then puts the choice into our dialog as if the user had made it there. Without
+ * controls of the application, the dialog never shows up. With them, it's shown after the portal
+ * with the choice and the application's controls, and a button to go back to the portal. */
+static void FILEDLG95_PortalRun(HWND hwnd)
+{
+    FileOpenDlgInfos *info = get_filedlg_infoptr(hwnd);
+    struct portal_file_chooser_params *params;
+    WCHAR folder[MAX_PATH], *path = NULL, *list, *text;
+    UINT pos;
+    int cur, filter_offset;
+    const WCHAR *p, *spec;
+    LPITEMIDLIST pidl;
+    const char *ptr;
+    NTSTATUS status;
+    BOOL custom;
+
+    if (!info || !info->portal.active || info->portal.ended) return;
+
+    /* Only skip our dialog when we are sure that there's nothing of the application in it. */
+    custom = info->portal.custom || portal_filedlg_has_app_controls(info, hwnd);
+
+    if (!(params = calloc(1, sizeof(*params))))
+    {
+        if (!info->portal.custom) portal_filedlg_reveal(hwnd, info);
+        return;
+    }
+
+    portal_set_string(params->title, sizeof(params->title), info->title);
+    if (info->DlgInfos.dwDlgProp & FODPROP_SAVEDLG)
+    {
+        WCHAR text[MAX_PATH];
+
+        params->flags = PORTAL_FLAG_SAVE;
+        GetWindowTextW(info->DlgInfos.hwndFileName, text, ARRAY_SIZE(text));
+        if (!wcspbrk(text, L"*?\""))
+            portal_set_string(params->name, sizeof(params->name), PathFindFileNameW(text));
+    }
+    else if (info->ofnInfos->Flags & OFN_ALLOWMULTISELECT) params->flags = PORTAL_FLAG_MULTIPLE;
+
+    pos = 0;
+    for (p = info->filter; p && *p; p = spec + lstrlenW(spec) + 1)
+    {
+        spec = p + lstrlenW(p) + 1;
+        if (!portal_add_filter(params, &pos, p, spec)) break;
+    }
+    /* the custom filter is the first entry of the combo box, the portal doesn't get it */
+    filter_offset = info->customfilter ? 1 : 0;
+    cur = SendMessageW(info->DlgInfos.hwndFileTypeCB, CB_GETCURSEL, 0, 0);
+    if (params->filters[0] && cur != CB_ERR && cur >= filter_offset) params->filter_index = cur - filter_offset + 1;
+
+    /* where the dialog is now, the application may have changed it */
+    if (COMDLG32_GetDisplayNameOf(info->ShellInfos.pidlAbsCurrent, folder)) portal_set_folder(params, folder);
+
+    status = portal_run(info->portal.custom ? hwnd : info->ofnInfos->hwndOwner, params);
+    if (!IsWindow(hwnd) || info->portal.ended) goto done;
+
+    if (status == STATUS_CANCELLED)
+    {
+        /* back to the previous choice */
+        if (info->portal.custom) goto done;
+        portal_filedlg_command(hwnd, IDCANCEL, BN_CLICKED, GetDlgItem(hwnd, IDCANCEL));
+        goto again;
+    }
+    ptr = params->results;
+    if (status || !(path = portal_get_next_path(&ptr)))
+    {
+        WARN("portal failed, status %#lx\n", status);
+        if (!info->portal.custom) portal_filedlg_reveal(hwnd, info);
+        goto done;
+    }
+    TRACE("chose %s, %u file(s)\n", debugstr_w(path), params->result_count);
+
+    /* replay the choice: file type, folder, file name */
+    if (params->filter_index)
+    {
+        int index = params->filter_index - 1 + filter_offset;
+
+        if (index != cur)
+        {
+            SendMessageW(info->DlgInfos.hwndFileTypeCB, CB_SETCURSEL, index, 0);
+            portal_filedlg_command(hwnd, IDC_FILETYPE, CBN_SELENDOK, info->DlgInfos.hwndFileTypeCB);
+        }
+    }
+
+    lstrcpynW(folder, path, min(PathFindFileNameW(path) - path + 1, ARRAY_SIZE(folder)));
+    if ((pidl = ILCreateFromPathW(folder)))
+    {
+        if (!ILIsEqual(pidl, info->ShellInfos.pidlAbsCurrent)) filedlg_browse_to_pidl(info, pidl);
+        ILFree(pidl);
+    }
+    else WARN("can't browse to %s\n", debugstr_w(folder));
+
+    if (!(list = portal_filedlg_file_list(path, params->result_count, ptr))) goto done;
+    SetWindowTextW(info->DlgInfos.hwndFileName, list);
+    SendCustomDlgNotificationMessage(hwnd, CDN_SELCHANGE);
+
+    /* The portal has asked about overwriting already, unless we add the extension. */
+    heap_free(info->portal.asked);
+    info->portal.asked = NULL;
+    if ((*PathFindExtensionW(path) || !info->defext || !*info->defext) &&
+        COMDLG32_GetDisplayNameOf(info->ShellInfos.pidlAbsCurrent, info->portal.asked_folder) &&
+        (info->portal.asked = heap_alloc((lstrlenW(list) + 1) * sizeof(WCHAR))))
+        lstrcpyW(info->portal.asked, list);
+
+    if (custom)
+    {
+        if (!info->portal.custom) portal_filedlg_show_custom(hwnd, info);
+        if ((text = portal_format_choice(path, params->result_count, list)))
+        {
+            portal_set_choice_text(hwnd, text);
+            free(text);
+        }
+        heap_free(list);
+        goto done;
+    }
+    heap_free(list);
+
+    portal_filedlg_command(hwnd, IDOK, BN_CLICKED, GetDlgItem(hwnd, IDOK));
+
+again:
+    /* the hook refused the file, or it was a folder: let the user choose again */
+    if (IsWindow(hwnd) && !info->portal.ended && info->portal.active && !info->portal.custom)
+        PostMessageW(hwnd, portal_filedlg_message(), 0, 0);
+done:
+    HeapFree(GetProcessHeap(), 0, path);
+    free(params);
 }
 
 static WCHAR *portal_multisz_AtoW(const char *str)

@@ -94,6 +94,17 @@ typedef struct
 
     BOOL ole_initialized;
     LPITEMIDLIST places[5];
+
+    /* XDG Desktop Portal: the dialog stays hidden and the portal is shown in its place */
+    struct {
+        BOOL active;
+        BOOL custom;            /* shown again after the portal, with the application's controls */
+        BOOL ended;             /* the dialog is closing */
+        WCHAR *asked;           /* the portal has asked about overwriting this file name, in that folder */
+        WCHAR asked_folder[MAX_PATH];
+        UINT nb_std;            /* our own child windows, anything else was added by the application */
+        HWND std[64];
+    } portal;
 } FileOpenDlgInfos;
 
 /***********************************************************************

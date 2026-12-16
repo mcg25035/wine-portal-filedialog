@@ -39,4 +39,14 @@ extern BOOL portal_get_spec_extension( const WCHAR *spec, WCHAR *ext, UINT size 
 extern WCHAR *portal_get_next_path( const char **ptr );
 extern NTSTATUS portal_run( HWND owner, struct portal_file_chooser_params *params );
 
+/* The custom dialog shown after the portal when the application has its own controls:
+ * the choice, a button to go back to the portal, and the application's controls. */
+#define IDC_PORTAL_CHOICE 0x5f0
+#define IDC_PORTAL_AGAIN  0x5f1
+
+extern void portal_create_choice_controls( HWND dlg );
+extern void portal_set_choice_text( HWND dlg, const WCHAR *text );
+extern UINT portal_layout_choice_controls( HWND dlg, const RECT *area );
+extern WCHAR *portal_format_choice( const WCHAR *path, UINT count, const WCHAR *names );
+
 #endif /* __WINE_COMDLG32_PORTAL_H */

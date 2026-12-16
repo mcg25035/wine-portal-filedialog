@@ -19737,3 +19737,11 @@ msgstr ""
 "\t\t如果沒有給定日期，則只有目的地檔案\n"
 "\t\t比來源檔案舊時才複製。\n"
 "\n"
+
+#: dlls/comdlg32/comdlg32.rc:149
+msgid "Selected:"
+msgstr "已選擇："
+
+#: dlls/comdlg32/comdlg32.rc:150
+msgid "&Choose Again..."
+msgstr "重新選擇(&C)..."

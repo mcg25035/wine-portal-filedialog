@@ -19585,3 +19585,11 @@ msgstr ""
 "[/D | /D:m-d-y] 拷贝在指定时间后创建或修改的文件。\n"
 "\t\t如果没有提供日期，将会只拷贝目标位置中比源位置旧的文件。\n"
 "\n"
+
+#: dlls/comdlg32/comdlg32.rc:149
+msgid "Selected:"
+msgstr "已选择："
+
+#: dlls/comdlg32/comdlg32.rc:150
+msgid "&Choose Again..."
+msgstr "重新选择(&C)..."

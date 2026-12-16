@@ -146,6 +146,8 @@ STRINGTABLE
     IDS_OPEN_FILE   "Open File"
     IDS_SELECT_FOLDER "Select Folder"
     IDS_FONT_SIZE_INPUT "Font size has to be a number."
+    IDS_PORTAL_SELECTED "Selected:"
+    IDS_PORTAL_CHOOSE_AGAIN "&Choose Again..."
 }
 
 /*
