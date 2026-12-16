@@ -1,13 +1,27 @@
-save: hr=00000000 type=2 ok=1 typechange=1  path=OUT\song.flac name=song.flac
-switch: hr=00000000 type=2 ok=1 typechange=2  path=OUT\song.flac name=song.flac
-addext: hr=00000000 type=2 ok=1 typechange=1  path=OUT\new.flac name=new.flac
+save: hr=00000000 type=2 ok=1 typechange=1 custom=1 folderchange=2 [OUT] selchange=0  path=OUT\song.flac name=song.flac
+switch: hr=00000000 type=2 ok=1 typechange=2 custom=1 folderchange=2 [OUT] selchange=0  path=OUT\song.wav.flac name=song.wav
+addext: hr=00000000 type=2 ok=1 typechange=1 custom=1 folderchange=2 [OUT] selchange=0  path=OUT\new.flac name=new
   OnOverwrite
-exists: hr=00000000 type=2 ok=1 typechange=1  path=OUT\exists.flac name=exists.flac
-chinese: hr=00000000 type=3 ok=1 typechange=1  path=OUT\歌 曲%.flp name=歌 曲%.flp
-cancel: hr=800704c7 type=2 ok=0 typechange=1
-reject: hr=00000000 type=2 ok=2 typechange=1  path=OUT\a.flac name=a.flac
-slow: hr=00000000 type=2 ok=1 typechange=1 responsive path=OUT\a.flac name=a.flac
-open: hr=00000000 type=3 ok=1 typechange=1  path=OUT\exists.flac name=exists.flac
-multi: hr=00000000 type=4 ok=1 typechange=1  count=2
+exists: hr=00000000 type=2 ok=1 typechange=1 custom=1 folderchange=2 [OUT] selchange=0  path=OUT\exists.flac name=exists
+chinese: hr=00000000 type=3 ok=1 typechange=1 custom=1 folderchange=2 [OUT] selchange=0  path=OUT\歌 曲%.flp name=歌 曲%.flp
+cancel: hr=800704c7 type=2 ok=0 typechange=1 custom=0 folderchange=1 [C:\users\steamuser\Desktop] selchange=0
+reject: hr=00000000 type=2 ok=2 typechange=1 custom=2 folderchange=2 [OUT] selchange=0  path=OUT\a.flac name=a.flac
+slow: hr=00000000 type=2 ok=1 typechange=1 custom=1 folderchange=2 [OUT] selchange=0 responsive path=OUT\a.flac name=a.flac
+open: hr=00000000 type=3 ok=1 typechange=1 custom=1 folderchange=2 [OUT] selchange=0  path=OUT\exists.flac name=exists.flac
+multi: hr=00000000 type=4 ok=1 typechange=1 custom=1 folderchange=2 [OUT] selchange=2  count=2
+plain: hr=00000000 type=2 ok=1 typechange=1 custom=0 folderchange=2 [OUT] selchange=0  path=OUT\song.flac name=song.flac
+plainreject: hr=00000000 type=2 ok=2 typechange=1 custom=0 folderchange=2 [OUT] selchange=0  path=OUT\a.flac name=a.flac
+again: hr=00000000 type=2 ok=1 typechange=1 custom=2 folderchange=2 [OUT] selchange=0  path=OUT\second.flac name=second.flac
+fav: hr=00000000 type=2 ok=1 typechange=1 custom=2 folderchange=4 [OUT] selchange=0  path=OUT\海底譚.flac name=海底譚.flac
 legacysave: 1 OUT\leg.flac idx=2
 legacymulti: 1 [OUT] [exists.flac] [two.flp]
+hooksave: 1 OUT\leg.flac seq=IFSTSO spec=[leg] folder=[OUT] idx=2 ok=1 prompts=0 custom=0 hidden
+hookexists: 1 OUT\exists.flac seq=IFSSO spec=[exists.flac] folder=[OUT] idx=1 ok=1 prompts=0 custom=0 hidden
+hookaddext: 1 OUT\exists.flac seq=IFSTSO spec=[exists] folder=[OUT] idx=2 ok=1 prompts=1 custom=0 hidden
+hookmulti: 1 [OUT] [exists.flac] [two.flp] seq=IFSSO spec=["exists.flac" "two.flp"] folder=[OUT] custom=0
+hookreject: 1 OUT\exists.flac seq=IFSSOSO spec=[exists.flac] folder=[OUT] idx=1 ok=2 prompts=0 custom=0 hidden
+hookcancel: 0  seq=IFS spec=[] folder=[OUT] idx=1 ok=0 prompts=0 custom=0
+hookctrl: 1 OUT\exists.flac seq=IFSSO spec=[exists.flac] folder=[OUT] idx=1 ok=1 prompts=0 custom=1 visible
+hookctrlreject: 1 OUT\exists.flac seq=IFSSOO spec=[exists.flac] folder=[OUT] idx=1 ok=2 prompts=0 custom=2 visible
+hookreadonly: 1 OUT\exists.flac seq=IFSSO spec=[exists.flac] folder=[OUT] idx=1 ok=1 prompts=0 custom=1 visible
+tmpl: 1 OUT\exists.flac seq= spec=[] folder=[] idx=1 ok=0 prompts=0 custom=2

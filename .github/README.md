@@ -57,9 +57,13 @@ prefixes. For problems, attach a log made with `WINEDEBUG=+commdlg` (it contains
 ## Limitations
 
 - 64-bit programs only.
-- Custom controls aren't shown, e.g. FL Studio's Favorites menu. Use your file dialog's bookmarks.
-- Old style dialogs with hooks or templates keep using Wine's dialog, also with `always`.
-- `SHBrowseForFolder` is part of shell32 and not covered.
+- With `always`, Wine's dialog still runs, hidden, and only the part that chooses the file is replaced by the
+  portal. If the program added controls of its own (e.g. FL Studio's Favorites menu, templates of old style
+  dialogs), a small dialog follows the portal with the choice, those controls and a button to choose again.
+- The portal can't ask the program about each file, so old style dialogs that hide files with
+  `CDN_INCLUDEITEM` show all files.
+- KDE Plasma 5.27 ignores the start folder when opening files (fixed in Plasma 6), it opens the folder used last.
+- Old style dialogs without `OFN_EXPLORER` and `SHBrowseForFolder` (part of shell32) keep using Wine's dialogs.
 
 ## Origin
 
